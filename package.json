@@ -1,0 +1,22 @@
+{
+  "name": "atp-kernel",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Agent Transaction Protocol Kernel",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "example": "npm run build && node dist/src/example.js",
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^4.1.12"
+  }
+}
