@@ -1,6 +1,6 @@
 # ATP Kernel
 
-ATP (Agent Transaction Protocol) Kernel is a TypeScript transaction coordinator for agent-driven works. It gives asynchronous handlers an optimistic, versioned workspace and commits their state changes together with outbox actions and compensation dismissal. It includes an in-memory store for single-process use and a file-backed SQLite store for persistence.
+ATP (Agent Transaction Protocol) Kernel is a TypeScript transaction coordinator for agent-driven workflows. It gives asynchronous handlers an optimistic, versioned workspace and commits their state changes together with outbox actions and compensation dismissal. It includes an in-memory store for single-process use and a file-backed SQLite store for persistence.
 
 ## Quick start
 
@@ -48,11 +48,11 @@ try {
 
 If versions changed, the attempt rolls back and the kernel may rerun the handler against a fresh snapshot. The handler can run more than once, so keep it focused on reading and staging changes. Do not perform non-idempotent external side effects inside it; use `tx.afterCommit()` for work that should be dispatched after a successful commit.
 
-The result is `{ value, transactionId, attempts }`. Errors from the handler or exhausted retries are thrown. The transaction context is only usable while its handler attempt is active.
+The result is `{ value, transactionId, attempts }`. A failed run rejects with its failure. The transaction's operational methods are usable only while its handler attempt is active; read-only fields such as `id`, `agentId`, `state`, and `signal` remain accessible afterward.
 
 ### Transaction context
 
-- `tx.get(key)` reads the attempt's snapshot, returning `undefined` for a missing or deleted key. It records the observed version for conflict detection.
+- `tx.get(key)` returns the attempt's staged write or deletion when present; otherwise it reads the attempt's snapshot and records the observed version for conflict detection. It returns `undefined` for a missing or deleted key.
 - `tx.set(key, value)` stages a JSON-compatible value; it also records the snapshot version if the key has not already been read.
 - `tx.delete(key)` stages a deletion. Deletes retain a versioned tombstone internally so later writes detect stale reads.
 - `tx.acquire(intents)` acquires resource scopes through the configured lock provider.
@@ -66,24 +66,24 @@ Values and payloads are intended to be JSON data.
 
 Kernel options and per-run options support retry limits and timeouts. Kernel defaults are:
 
-| Option             |  Default | Meaning                                                                            |
-| ------------------ | -------: | ---------------------------------------------------------------------------------- |
-| `maxRetries`       |      `3` | Retries after optimistic conflicts; a value of 3 permits up to 4 handler attempts. |
-| `timeoutMs`        | `10_000` | Timeout passed to lock acquisition.                                                |
-| `retryBaseDelayMs` |     `10` | Starting bound for randomized exponential retry delays.                            |
-| `retryMaxDelayMs`  |  `1_000` | Maximum retry delay.                                                               |
-| `commitRetries`    |      `1` | Additional retries for an ambiguous `compareAndCommit` store error.                |
-| `retryLockTimeout` |   `true` | Whether a lock timeout is retried with a fresh transaction attempt.                |
+| Option             |  Default | Meaning                                                                                                           |
+| ------------------ | -------: | ----------------------------------------------------------------------------------------------------------------- |
+| `maxRetries`       |      `3` | Retries after optimistic conflicts and, by default, lock timeouts; a value of 3 permits up to 4 handler attempts. |
+| `timeoutMs`        | `10_000` | Timeout passed to lock acquisition.                                                                               |
+| `retryBaseDelayMs` |     `10` | Starting bound for randomized exponential retry delays.                                                           |
+| `retryMaxDelayMs`  |  `1_000` | Maximum retry delay.                                                                                              |
+| `commitRetries`    |      `1` | Additional attempts after a `compareAndCommit()` error when receipt lookup finds no receipt or fails.             |
+| `retryLockTimeout` |   `true` | Whether a lock timeout is retried with a fresh transaction attempt.                                               |
 
-`run()` options can override `maxRetries`, `timeoutMs`, `signal`, and `transactionId`. The signal is checked during lock acquisition and retry delays, and checked again before commit. The kernel does not forcibly interrupt an in-progress handler; handlers can observe `tx.signal` and should cooperate with cancellation for their own asynchronous work.
+`run()` options can override `maxRetries`, `timeoutMs`, `signal`, and `transactionId`. The signal is passed to the lock provider; cancellation while waiting depends on that provider honoring it. The default lock manager honors the signal. The kernel checks it during retry delays and again before commit. It does not forcibly interrupt an in-progress handler; handlers can observe `tx.signal` and should cooperate with cancellation for their own asynchronous work.
 
-Use a stable `transactionId` when the caller needs to reconcile an uncertain commit after a lost response. Successful commit requests are idempotent at the store level, and the store retains a commit receipt. If a later `run()` starts with an ID that already has a receipt, it throws `TransactionAlreadyCommittedError` with that receipt rather than running the handler. The caller must ensure only one `run()` with a given ID is in flight at a time; concurrent calls can both execute their handlers before either commit becomes visible.
+Use a stable `transactionId` when the caller needs to reconcile an uncertain commit after a lost response. The built-in stores fingerprint commit requests, replay identical committed requests, and reject reuse of an ID with different commit contents. Custom stores must provide idempotent replay for identical requests. If a later `run()` starts with an ID that already has a receipt, it throws `TransactionAlreadyCommittedError` with that receipt rather than running the handler. Keep calls with the same ID single-flight. Concurrent calls can both execute their handlers before either commit becomes visible. If the second call's commit request differs and the store rejects it, the kernel's reconciliation path can still treat the first call's receipt as proof that the second request committed. The second call may return its own handler value even though its distinct commit request was not applied; any differing writes or outbox actions from that request were not committed. The kernel currently checks only whether a receipt exists, not whether its request fingerprint matches.
 
 ## Locks
 
-The default `ScopeLockManager` grants all requested intents together, orders intents consistently, queues contending waiters FIFO, and supports timeout and cancellation. Scopes overlap when one colon-delimited scope is a prefix of the other, and only when their `resourceId` values match. For example, `repo:auth` overlaps `repo:auth:login`.
+The default `ScopeLockManager` grants all requested intents together, orders intents consistently, and supports timeout and cancellation. It scans the queue for grantable requests, so a later request can be granted while an earlier conflicting request remains blocked; strict FIFO fairness is not guaranteed. Scopes overlap when one colon-delimited scope is a prefix of the other, and only when their `resourceId` values match. For example, `repo:auth` overlaps `repo:auth:login`. The kernel recognizes retryable lock timeouts when the provider throws the exported `LockTimeoutError` class.
 
-The default lock manager exists only in the current process. SQLite makes store state persistent, but it does not make this default lock manager shared between processes. Supply a `LockProvider` through `KernelOptions` when transactions in separate processes need coordinated explicit locks. A custom provider should provide bounded acquisition, safe expiry/fencing after process loss, and idempotent release. The kernel does not detect deadlocks caused by acquiring scopes in separate calls.
+Each `AgentTransactionKernel` creates its own default lock manager. Separate kernel instances do not coordinate through their defaults. To coordinate locks across kernels in one process, pass them the same `LockProvider` instance. Cross-process coordination requires providers backed by a shared coordination system; SQLite persistence does not make default locks shared. A custom provider should provide bounded acquisition, safe expiry or fencing after process loss, and idempotent release. The kernel does not detect deadlocks caused by acquiring scopes in separate calls.
 
 Optimistic version checks still guard the store commit. Locks coordinate callers that use the lock provider; they do not replace the store's version checks.
 
@@ -115,11 +115,15 @@ const worker = kernel.outbox.runWorker({
 
 Delivery is **at least once**, not exactly once. Executors should be idempotent because a worker can complete an external action and then lose its lease or fail to persist settlement. Failed actions remain eligible for retry after exponential backoff; expired running leases can be reclaimed. Use unique worker IDs when workers may overlap. Outbox defaults are a 1-second base backoff, 60-second maximum backoff, and 30-second lease. `dispatchBatch()` defaults to a generated worker ID and a batch size of 20.
 
+`runWorker()` observes its signal between batches and during polling waits. Aborting the signal does not interrupt an active batch or executor; the worker promise resolves after the current batch returns.
+
 ## Compensation and recovery
 
 Register a compensation executor on `kernel.recovery` for each compensation type. The executor receives the JSON payload and idempotency key. `kernel.recovery.recover(transactionId?)` makes one pass over pending, failed, and running records, and reports `{ succeeded, failed }`. Failed work stays recoverable for later calls; there is no built-in attempt limit. Executors should be idempotent because execution may finish before its completion status is persisted. `kernel.recovery.getHistory(transactionId?)` reads the records, and `kernel.recovery.dismiss(id)` dismisses an eligible record.
 
 Compensations are persisted when registered, before the enclosing transaction commits. A successful transaction dismisses them atomically with its writes; when a handler attempt reaches a terminal rollback, the kernel runs recovery for that transaction. During optimistic/configured lock-timeout retries, the current attempt's compensation is kept for reuse rather than immediately executed.
+
+Recovery sweeps can see records from transactions that are still in progress. If a sweep marks such a record running or completes it before the transaction commits, the commit may fail because the store can no longer dismiss that record. The store does not atomically claim or fence compensation records, so overlapping sweeps can execute the same action concurrently. Coordinate recovery with active transactions and other sweepers, and make compensation executors idempotent.
 
 ## Stores and adapter requirements
 
@@ -127,7 +131,7 @@ Compensations are persisted when registered, before the enclosing transaction co
 - `SqliteStore` stores versioned state, commit receipts, audit events, compensations, and outbox records in a SQLite database. Its atomic commit uses a SQLite transaction, including state writes, outbox inserts, compensation dismissals, and the receipt.
 - `StoreAdapter` is exported for custom adapters. Its contract requires atomic commits and receipts, idempotent commit replay, compensation uniqueness by transaction and idempotency key, and leased/fenced outbox claims and settlements.
 
-SQLite retention helpers are available through the store: `pruneCompleted(before)` removes old completed outbox and compensation records and eligible commit receipts; `pruneAudit(before)` removes audit events older than the given timestamp in milliseconds. Keep in mind that pruning commit receipts affects how long an old transaction ID can be recognized as already committed.
+Both built-in stores expose retention helpers: `pruneCompleted(before)` removes old completed outbox and compensation records and eligible commit receipts; `pruneAudit(before)` removes audit events older than the given timestamp in milliseconds. Pruning commit receipts affects how long an old transaction ID can be recognized as already committed.
 
 ## Audit and telemetry
 
@@ -162,5 +166,5 @@ npm install
 npm run typecheck  # Type check without emitting
 npm test           # Run the Vitest tests
 npm run build      # Compile to dist/
-npm run example    # Build and run src/example.ts
+npm run example    # Build and run the compiled example
 ```
