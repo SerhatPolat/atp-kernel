@@ -1,18 +1,15 @@
 import type {
   JsonValue,
   OutboxRecord,
-  StoreAdapter,
   VersionedValue,
   WriteEntry,
 } from "./types.js";
+
 /** One fresh optimistic workspace per attempt. Reads record absent keys as version null. */
 export class TransactionWorkspace {
   private reads = new Map<string, number | null>();
   private writes = new Map<string, WriteEntry>();
-  constructor(
-    private readonly store: StoreAdapter,
-    private readonly snapshot: ReadonlyMap<string, VersionedValue>
-  ) {}
+  constructor(private readonly snapshot: ReadonlyMap<string, VersionedValue>) {}
   async get(key: string): Promise<JsonValue | undefined> {
     if (this.writes.has(key)) {
       const w = this.writes.get(key)!;

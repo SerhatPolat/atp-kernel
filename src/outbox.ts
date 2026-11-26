@@ -5,7 +5,6 @@ import type {
   OutboxExecutor,
   OutboxRecord,
   StoreAdapter,
-  TelemetryEvent,
   TelemetryHook,
 } from "./types.js";
 

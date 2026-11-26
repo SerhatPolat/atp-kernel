@@ -290,10 +290,7 @@ export class AgentTransactionKernel {
       let transaction: Transaction | undefined;
       let workspace: TransactionWorkspace | undefined;
       try {
-        workspace = new TransactionWorkspace(
-          this.store,
-          await this.readSnapshot()
-        );
+        workspace = new TransactionWorkspace(await this.readSnapshot());
         transaction = new Transaction(
           transactionId,
           agentId,
